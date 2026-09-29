@@ -43,7 +43,7 @@ export function normTitle(titleText) {
     .trim();
 }
 
-/** Validate the timeline JSON: an array of {date, title, description} strings. */
+/** Validate the timeline JSON: an array of {date, title, description} strings; id/kind/places pass through. */
 function normalizeTimelineSnapshot(payload) {
   if (!Array.isArray(payload)) return null;
   const rows = [];
@@ -56,11 +56,15 @@ function normalizeTimelineSnapshot(payload) {
       typeof row.description !== 'string'
     )
       return null;
-    rows.push({
+    const normalized = {
       date: row.date,
       title: row.title,
       description: row.description,
-    });
+    };
+    if (typeof row.id === 'string') normalized.id = row.id;
+    if (typeof row.kind === 'string') normalized.kind = row.kind;
+    if (Array.isArray(row.places)) normalized.places = row.places;
+    rows.push(normalized);
   }
   return rows;
 }

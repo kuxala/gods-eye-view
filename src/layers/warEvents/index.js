@@ -2,8 +2,8 @@ import * as Cesium from 'cesium';
 import { governorRequestRender } from '../../renderGovernor.js';
 import { showInfoCard, hideInfoCard } from '../../ui/msInfoCard.js';
 import { isPointerFree } from '../../data/inputOwnership.js';
-import { IRAN_WAR_EVENT_PLACES } from '../../data/iranWarEventPlaces.js';
-import { parseEventDate, normDate, normTitle } from './source.js';
+import { resolveRowPlaces } from './places.js';
+import { parseEventDate } from './source.js';
 
 export { createIranWarTimelineSource, parseEventDate } from './source.js';
 
@@ -60,37 +60,31 @@ function rowsChanged(previousRows, nextRows) {
   );
 }
 
-/** Build the placed-event index: one entity spec per (row, place) pair matched by date + title prefix. */
+/** Build the placed-event index: one entity spec per (row, place) pair. Site `places` win; old rows use the frozen table. */
 function buildPlacedEvents(rows) {
   const entries = [];
   let unplaced = 0;
   rows.forEach((row, rowIndex) => {
     const epochMs = parseEventDate(row.date);
     if (epochMs == null) return;
-    const rowDate = normDate(row.date);
-    const rowTitle = normTitle(row.title);
-    const entry = IRAN_WAR_EVENT_PLACES.find(
-      (candidate) =>
-        normDate(candidate.date) === rowDate &&
-        rowTitle.startsWith(normTitle(candidate.title)),
-    );
-    if (!entry) {
+    const resolved = resolveRowPlaces(row);
+    if (!resolved) {
       unplaced++;
       return;
     }
-    entry.places.forEach((place, placeIndex) => {
+    resolved.places.forEach((place, placeIndex) => {
       entries.push({
         // rowIndex disambiguates two different timeline rows that resolve
-        // to the same place entry (same date:normTitle match) — without it
-        // their ids collide and Cesium's entities.add() throws forever.
-        id: `iran-war-events:${rowDate}:${normTitle(entry.title)}:${placeIndex}:${rowIndex}`,
+        // to the same key — without it their ids collide and Cesium's
+        // entities.add() throws forever.
+        id: `iran-war-events:${resolved.key}:${placeIndex}:${rowIndex}`,
         epochMs,
         title: row.title,
         description: row.description,
         dateText: row.date,
         // A row can pin both sides' actions (e.g. a US strike and the Iranian
-        // retaliation); a place-level kind overrides the entry's.
-        kind: place.kind || entry.kind,
+        // retaliation); a place-level kind overrides the row's.
+        kind: place.kind || resolved.kind,
         place,
       });
     });

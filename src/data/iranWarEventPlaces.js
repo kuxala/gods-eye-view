@@ -1,3 +1,6 @@
+// FROZEN 2026-09-29 — superseded by site TIMELINE.places (militaryspend.org
+// /data/iran-war-timeline.json). Do not add entries; only rows without
+// `places` fall back to this table (src/layers/warEvents/places.js).
 // Coordinates for Iran-war timeline events (see task-3-brief.md). Keyed by
 // `date` + a title prefix — the production dataset has duplicate dates, so
 // date alone isn't unique. Matching (see src/layers/warEvents/source.js):
