@@ -2,6 +2,13 @@ import { isRecognizedAisEnvelope } from '../../../src/data/aisStreamAdapter.js';
 import { observeHormuzPosition } from './hormuz-transits.js';
 export const AISSTREAM_CACHE_MAX = 50000;
 export const AISSTREAM_STALE_MS = 30 * 60 * 1000;
+// Full stale scans are O(cache), so they are rate-limited rather than run per
+// message. Readers filter by age themselves.
+export const AISSTREAM_PRUNE_INTERVAL_MS = 15_000;
+// Overflow evicts down to this mark so a full cache is not re-sorted for every
+// new vessel.
+const AISSTREAM_CACHE_EVICT_TO = Math.floor(AISSTREAM_CACHE_MAX * 0.95);
+let _lastStaleScanAt = 0;
 // Per-MMSI recent-path ring buffers (PRD WS-F F3). Float32 lat/lon (~1m
 // precision, fine for 25m thinning) + Uint32 epoch seconds ≈ 12B/sample;
 // 64 samples × 50k MMSIs worst case ≈ 38MB. Tracks exist only while the dev
@@ -65,6 +72,12 @@ export function ingestAisStreamEnvelope(envelope) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return true;
 
   const staticData = _aisStreamStatic.get(mmsi) || {};
+  // A vessel returning after going stale, before a scan reached it, must not
+  // inherit its old track.
+  if (_aisStreamVessels.get(mmsi)?._updatedAt < staleCutoff()) {
+    _aisStreamTracks.delete(mmsi);
+    _aisStreamTrackPending.delete(mmsi);
+  }
   _aisStreamVessels.set(mmsi, {
     lat,
     lon,
@@ -135,7 +148,7 @@ function appendAisTrackSample(mmsi, lat, lon, epochSec) {
   let track = _aisStreamTracks.get(mmsi);
   if (!track) {
     const pending = _aisStreamTrackPending.get(mmsi);
-    if (!pending) {
+    if (!pending || pending.epochSec < Math.floor(staleCutoff() / 1000)) {
       _aisStreamTrackPending.set(mmsi, { lat, lon, epochSec });
       return;
     }
@@ -183,6 +196,7 @@ function writeAisTrackSample(track, lat, lon, epochSec) {
  * @returns {Array<{lat:number,lon:number,t:number}>}
  */
 export function readAisTrack(mmsi) {
+  if (_aisStreamVessels.get(mmsi)?._updatedAt < staleCutoff()) return [];
   const track = _aisStreamTracks.get(mmsi);
   if (!track || !track.len) return [];
   const samples = [];
@@ -238,7 +252,7 @@ function vesselTypeFromAis(message, staticData = {}) {
 }
 
 export function aisStreamRows(maxRows) {
-  const cutoff = Date.now() - AISSTREAM_STALE_MS;
+  const cutoff = staleCutoff();
   const rows = [];
   for (const row of _aisStreamVessels.values()) {
     if (row._updatedAt >= cutoff) rows.push(row);
@@ -247,14 +261,28 @@ export function aisStreamRows(maxRows) {
   return rows.slice(0, maxRows).map(({ _updatedAt, ...row }) => row);
 }
 
+function staleCutoff() {
+  return Date.now() - AISSTREAM_STALE_MS;
+}
+
+/** Cached vessel count, including stale entries awaiting the next scan. */
+export function aisStreamCacheSize() {
+  return _aisStreamVessels.size;
+}
+
 function pruneAisStreamCache() {
-  const cutoff = Date.now() - AISSTREAM_STALE_MS;
+  const now = Date.now();
+  // abs(): a backwards clock step must not suspend scanning.
+  if (Math.abs(now - _lastStaleScanAt) >= AISSTREAM_PRUNE_INTERVAL_MS) {
+    _lastStaleScanAt = now;
+    pruneStaleAisEntries(now - AISSTREAM_STALE_MS);
+  }
+  if (_aisStreamVessels.size > AISSTREAM_CACHE_MAX) evictOldestAisVessels();
+}
+
+function pruneStaleAisEntries(cutoff) {
   for (const [mmsi, row] of _aisStreamVessels) {
-    if (row._updatedAt < cutoff) {
-      _aisStreamVessels.delete(mmsi);
-      _aisStreamTracks.delete(mmsi);
-      _aisStreamTrackPending.delete(mmsi);
-    }
+    if (row._updatedAt < cutoff) deleteAisVessel(mmsi);
   }
   // Pending single-fix entries for vessels never seen again must not leak
   const pendingCutoffSec = Math.floor(cutoff / 1000);
@@ -262,18 +290,24 @@ function pruneAisStreamCache() {
     if (pending.epochSec < pendingCutoffSec)
       _aisStreamTrackPending.delete(mmsi);
   }
-  if (_aisStreamVessels.size <= AISSTREAM_CACHE_MAX) return;
+}
+
+function evictOldestAisVessels() {
   const ordered = [..._aisStreamVessels.entries()].sort(
     (a, b) => a[1]._updatedAt - b[1]._updatedAt,
   );
   for (const [mmsi] of ordered.slice(
     0,
-    _aisStreamVessels.size - AISSTREAM_CACHE_MAX,
+    _aisStreamVessels.size - AISSTREAM_CACHE_EVICT_TO,
   )) {
-    _aisStreamVessels.delete(mmsi);
-    _aisStreamTracks.delete(mmsi);
-    _aisStreamTrackPending.delete(mmsi);
+    deleteAisVessel(mmsi);
   }
+}
+
+function deleteAisVessel(mmsi) {
+  _aisStreamVessels.delete(mmsi);
+  _aisStreamTracks.delete(mmsi);
+  _aisStreamTrackPending.delete(mmsi);
 }
 
 export function newestAisPositionAt(rows) {
